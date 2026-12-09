@@ -172,7 +172,8 @@ enum GameMode {
         for window in windowList {
             guard let pid = window[kCGWindowOwnerPID as String] as? Int32, pid != ownPID,
                   let bounds = window[kCGWindowBounds as String] as? [String: CGFloat],
-                  let layer = window[kCGWindowLayer as String] as? Int, layer == 0 // normal windows only
+                  let layer = window[kCGWindowLayer as String] as? Int, layer == 0, // normal windows only
+                  NSRunningApplication(processIdentifier: pid)?.activationPolicy == .regular
             else { continue }
             let windowRect = CGRect(x: bounds["X"] ?? 0, y: bounds["Y"] ?? 0,
                                     width: bounds["Width"] ?? 0, height: bounds["Height"] ?? 0)
