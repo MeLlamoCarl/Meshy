@@ -201,7 +201,30 @@ enum ScreenSharing {
         if isOffConsoleSession() {
             return true
         }
+        if hasStatusIndicator() {
+            return true
+        }
         return hasActiveSharingProcess()
+    }
+
+    /// Window Server places an onscreen `StatusIndicator` window in the menu bar whenever
+    /// macOS is showing the system privacy/screen-capture indicator (covers ScreenCaptureKit
+    /// apps like Sill, Discord, Meet, Zoom, etc. without needing Screen Recording permission).
+    private static func hasStatusIndicator() -> Bool {
+        let windowList = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID)
+            as? [[String: Any]] ?? []
+        for window in windowList {
+            guard let owner = window[kCGWindowOwnerName as String] as? String,
+                  owner == "Window Server",
+                  let name = window[kCGWindowName as String] as? String,
+                  name == "StatusIndicator"
+            else { continue }
+            let alpha = window[kCGWindowAlpha as String] as? Double ?? 0
+            if alpha > 0 {
+                return true
+            }
+        }
+        return false
     }
 
     private static func isMirrored(screenID: String?) -> Bool {
