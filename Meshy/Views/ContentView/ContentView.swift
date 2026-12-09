@@ -17,6 +17,8 @@ struct ContentView: View {
     private var renameText: String = ""
     @AppStorage("pauseOnGameMode")
     private var pauseOnGameMode: Bool = true
+    @AppStorage("pauseOnScreenSharing")
+    private var pauseOnScreenSharing: Bool = true
     @State
     private var launchAtLogin: Bool = LaunchAtLogin.isEnabled
 
@@ -292,6 +294,11 @@ struct ContentView: View {
 
                 Toggle("Pause when app is fullscreen", isOn: $pauseOnGameMode)
                     .onChange(of: pauseOnGameMode) { _ in
+                        wallpaperService.updatePauseStates()
+                    }
+
+                Toggle("Pause when sharing screen", isOn: $pauseOnScreenSharing)
+                    .onChange(of: pauseOnScreenSharing) { _ in
                         wallpaperService.updatePauseStates()
                     }
 

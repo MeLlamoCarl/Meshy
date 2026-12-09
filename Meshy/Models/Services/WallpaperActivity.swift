@@ -4,6 +4,7 @@
 //
 
 import AppKit
+import Darwin
 
 /// Decides, for one wallpaper window, whether it should be drawing and how often. One place for
 /// every reason to stop (another app full screen, the window fully covered, the displays asleep)
@@ -33,12 +34,16 @@ final class WallpaperActivity {
     private var isOccluded = false
     private var screensAsleep = false
     private var occlusionWork: DispatchWorkItem?
+    private var screenSharingTimer: Timer?
     private var observers: [(NotificationCenter, NSObjectProtocol)] = []
 
     init(window: NSWindow, screenID: String) {
         self.window = window
         self.screenID = screenID
-        UserDefaults.standard.register(defaults: ["pauseOnGameMode": true])
+        UserDefaults.standard.register(defaults: [
+            "pauseOnGameMode": true,
+            "pauseOnScreenSharing": true
+        ])
 
         let workspace = NSWorkspace.shared.notificationCenter
         // Another app going (or leaving) full screen.
@@ -58,19 +63,40 @@ final class WallpaperActivity {
         observers.forEach { center, token in center.removeObserver(token) }
         observers = []
         occlusionWork?.cancel()
+        screenSharingTimer?.invalidate()
+        screenSharingTimer = nil
         onChange = nil
     }
 
-    /// Re-evaluates everything (also called when the "pause in full screen" setting changes).
+    /// Re-evaluates everything (also called when the pause settings change).
     func update() {
         let pauseOnGameMode = UserDefaults.standard.bool(forKey: "pauseOnGameMode")
+        let pauseOnScreenSharing = UserDefaults.standard.bool(forKey: "pauseOnScreenSharing")
+        updateScreenSharingTimer(enabled: pauseOnScreenSharing && !screensAsleep)
+
         var next = State()
         next.isPaused = screensAsleep || isOccluded
             || (pauseOnGameMode && GameMode.isOtherAppFullScreen(on: screenID))
+            || (pauseOnScreenSharing && ScreenSharing.isActive(on: screenID))
         next.maxFramesPerSecond = Self.maxFramesPerSecond(on: screen)
         guard next != state else { return }
         state = next
         onChange?(next)
+    }
+
+    private func updateScreenSharingTimer(enabled: Bool) {
+        if enabled, screenSharingTimer == nil {
+            let timer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.update()
+                }
+            }
+            timer.tolerance = 1
+            screenSharingTimer = timer
+        } else if !enabled, let timer = screenSharingTimer {
+            timer.invalidate()
+            screenSharingTimer = nil
+        }
     }
 
     private var screen: NSScreen? {
@@ -151,6 +177,60 @@ enum GameMode {
             let windowRect = CGRect(x: bounds["X"] ?? 0, y: bounds["Y"] ?? 0,
                                     width: bounds["Width"] ?? 0, height: bounds["Height"] ?? 0)
             if windowRect.insetBy(dx: -1, dy: -1).contains(screenRect) {
+                return true
+            }
+        }
+        return false
+    }
+}
+
+/// Detects active screen sharing, remote desktop sessions, or display mirroring without
+/// requiring Screen Recording permission.
+enum ScreenSharing {
+    private static let sharingProcesses: Set<String> = [
+        "ScreensharingAgent",
+        "ScreenSharingMenulet",
+        "screencapture"
+    ]
+
+    static func isActive(on screenID: String?) -> Bool {
+        if isMirrored(screenID: screenID) {
+            return true
+        }
+        if isOffConsoleSession() {
+            return true
+        }
+        return hasActiveSharingProcess()
+    }
+
+    private static func isMirrored(screenID: String?) -> Bool {
+        guard let screen = NSScreen.screens.first(where: { $0.uuidString == screenID }) ?? NSScreen.main,
+              let displayID = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID
+        else { return false }
+        return CGDisplayIsInMirrorSet(displayID) != 0
+    }
+
+    private static func isOffConsoleSession() -> Bool {
+        guard let session = CGSessionCopyCurrentDictionary() as? [String: Any],
+              let onConsole = session[kCGSessionOnConsoleKey as String] as? Bool
+        else { return false }
+        return !onConsole
+    }
+
+    private static func hasActiveSharingProcess() -> Bool {
+        let count = proc_listallpids(nil, 0)
+        guard count > 0 else { return false }
+        var pids = [pid_t](repeating: 0, count: Int(count) + 32)
+        let bytes = proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.stride))
+        guard bytes > 0 else { return false }
+        let pidCount = Int(bytes) / MemoryLayout<pid_t>.stride
+        var nameBuffer = [CChar](repeating: 0, count: 256)
+        for i in 0 ..< pidCount {
+            let pid = pids[i]
+            guard pid > 0 else { continue }
+            let len = proc_name(pid, &nameBuffer, UInt32(nameBuffer.count))
+            if len > 0, let name = String(cString: nameBuffer, encoding: .utf8),
+               sharingProcesses.contains(name) {
                 return true
             }
         }
