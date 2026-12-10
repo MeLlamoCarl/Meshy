@@ -55,7 +55,8 @@ final class WallpaperActivity {
         observe(NotificationCenter.default, [NSWindow.didChangeOcclusionStateNotification]) { $0.occlusionDidChange() }
         observe(NotificationCenter.default, [NSApplication.didChangeScreenParametersNotification,
                                              .NSProcessInfoPowerStateDidChange,
-                                             ProcessInfo.thermalStateDidChangeNotification]) { $0.update() }
+                                             ProcessInfo.thermalStateDidChangeNotification,
+                                             ScreenCaptureMonitor.didChangeNotification]) { $0.update() }
         update()
     }
 
@@ -85,6 +86,7 @@ final class WallpaperActivity {
     }
 
     private func updateScreenSharingTimer(enabled: Bool) {
+        ScreenCaptureMonitor.shared.setEnabled(enabled)
         if enabled, screenSharingTimer == nil {
             let timer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
                 MainActor.assumeIsolated {
@@ -200,6 +202,7 @@ enum ScreenSharing {
     /// (which raises the Window Server StatusIndicator). Browsers and background utilities are
     /// intentionally excluded to avoid false positives; users can add any extra app in Settings.
     private static let builtInBundleIDs: Set<String> = [
+        "me.saffer.sill.mac",
         "com.hnc.Discord",
         "com.hnc.DiscordPTB",
         "com.hnc.DiscordCanary",
@@ -265,6 +268,7 @@ enum ScreenSharing {
         return identifier
     }
 
+    @MainActor
     static func isActive(on screenID: String?) -> Bool {
         if isMirrored(screenID: screenID) {
             return true
@@ -275,7 +279,29 @@ enum ScreenSharing {
         if hasActiveSharingProcess() {
             return true
         }
-        return hasStatusIndicator() && hasKnownSharingAppRunning()
+        guard hasStatusIndicator() else { return false }
+        if ScreenCaptureMonitor.shared.isRunning {
+            return ScreenCaptureMonitor.shared.activeScreenCaptureApps.contains { app in
+                matchesConfiguredApp(name: app.name, bundleID: app.bundleID)
+            }
+        }
+        return hasKnownSharingAppRunning()
+    }
+
+    static func matchesConfiguredApp(name: String, bundleID: String) -> Bool {
+        let customLower = Set(customApps.map { $0.lowercased() })
+        if !bundleID.isEmpty {
+            if builtInBundleIDs.contains(bundleID) || customLower.contains(bundleID.lowercased()) {
+                return true
+            }
+        }
+        let lowerName = name.lowercased()
+        if !lowerName.isEmpty {
+            if builtInAppNames.contains(lowerName) || customLower.contains(lowerName) {
+                return true
+            }
+        }
+        return false
     }
 
     private static func hasKnownSharingAppRunning() -> Bool {
@@ -348,5 +374,127 @@ enum ScreenSharing {
             }
         }
         return false
+    }
+}
+
+/// Streams `ControlCenter` sensor-indicator updates so we know *which* app actually holds
+/// `[scr]` (screen capture) instead of treating every `StatusIndicator` flash (e.g. background
+/// utilities or microphone/camera) as screen sharing.
+@MainActor
+final class ScreenCaptureMonitor {
+    struct Attribution: Equatable {
+        let name: String
+        let bundleID: String
+    }
+
+    static let shared = ScreenCaptureMonitor()
+    static let didChangeNotification = Notification.Name("MeshyScreenCaptureMonitorDidChange")
+
+    private(set) var activeScreenCaptureApps: [Attribution] = []
+    private(set) var isRunning = false
+
+    private var process: Process?
+    private var pipe: Pipe?
+    private var buffer = ""
+
+    private init() {
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.stop()
+            }
+        }
+    }
+
+    func setEnabled(_ enabled: Bool) {
+        if enabled {
+            start()
+        } else {
+            stop()
+        }
+    }
+
+    private func start() {
+        guard process == nil else { return }
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/log")
+        proc.arguments = [
+            "stream",
+            "--predicate",
+            "subsystem == 'com.apple.controlcenter' AND category == 'sensor-indicators' AND eventMessage CONTAINS 'Sorted active attributions'",
+            "--style", "compact"
+        ]
+        let outPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = FileHandle.nullDevice
+
+        outPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let data = handle.availableData
+            guard !data.isEmpty, let chunk = String(data: data, encoding: .utf8) else { return }
+            Task { @MainActor [weak self] in
+                self?.consume(chunk)
+            }
+        }
+
+        proc.terminationHandler = { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.isRunning = false
+                self?.process = nil
+                self?.pipe = nil
+            }
+        }
+
+        do {
+            try proc.run()
+            process = proc
+            pipe = outPipe
+            isRunning = true
+        } catch {
+            isRunning = false
+        }
+    }
+
+    private func stop() {
+        pipe?.fileHandleForReading.readabilityHandler = nil
+        if let proc = process, proc.isRunning {
+            proc.terminate()
+        }
+        process = nil
+        pipe = nil
+        isRunning = false
+        buffer = ""
+        activeScreenCaptureApps = []
+    }
+
+    private func consume(_ chunk: String) {
+        buffer.append(chunk)
+        let lines = buffer.components(separatedBy: "\n")
+        buffer = lines.last ?? ""
+        for line in lines.dropLast() {
+            guard let marker = line.range(of: "Sorted active attributions from SystemStatus update: ") else { continue }
+            let payload = String(line[marker.upperBound...])
+            let parsed = Self.parseScreenAttributions(from: payload)
+            if parsed != activeScreenCaptureApps {
+                activeScreenCaptureApps = parsed
+                NotificationCenter.default.post(name: Self.didChangeNotification, object: nil)
+            }
+        }
+    }
+
+    /// Parses entries like `[scr] Sill (me.saffer.sill.mac)` from ControlCenter's attribution list.
+    private static func parseScreenAttributions(from payload: String) -> [Attribution] {
+        guard let regex = try? NSRegularExpression(pattern: #"\[scr\]\s+([^()]+?)\s*\(([^()]+)\)"#) else {
+            return []
+        }
+        let ns = payload as NSString
+        let matches = regex.matches(in: payload, range: NSRange(location: 0, length: ns.length))
+        return matches.map { match in
+            let name = ns.substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespaces)
+            let bundleID = ns.substring(with: match.range(at: 2)).trimmingCharacters(in: .whitespaces)
+            return Attribution(name: name, bundleID: bundleID)
+        }
     }
 }
