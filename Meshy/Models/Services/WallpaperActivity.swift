@@ -188,11 +188,82 @@ enum GameMode {
 /// Detects active screen sharing, remote desktop sessions, or display mirroring without
 /// requiring Screen Recording permission.
 enum ScreenSharing {
+    static let customAppsKey = "screenSharingCustomApps"
+
     private static let sharingProcesses: Set<String> = [
         "ScreensharingAgent",
         "ScreenSharingMenulet",
         "screencapture"
     ]
+
+    /// Built-in screen-sharing, remote-desktop, and conferencing apps that use ScreenCaptureKit
+    /// (which raises the Window Server StatusIndicator). Browsers and background utilities are
+    /// intentionally excluded to avoid false positives; users can add any extra app in Settings.
+    private static let builtInBundleIDs: Set<String> = [
+        "com.hnc.Discord",
+        "com.hnc.DiscordPTB",
+        "com.hnc.DiscordCanary",
+        "us.zoom.xos",
+        "com.microsoft.teams",
+        "com.microsoft.teams2",
+        "com.tinyspeck.slackmacgap",
+        "com.obsproject.obs-studio",
+        "com.teamviewer.TeamViewer",
+        "com.philandro.anydesk",
+        "com.carriez.rustdesk",
+        "tv.parsec.www",
+        "com.apple.FaceTime",
+        "com.apple.ScreenSharing",
+        "com.apple.RemoteDesktop",
+        "com.cisco.webexmeetingsapp",
+        "com.loom.desktop"
+    ]
+
+    private static let builtInAppNames: Set<String> = [
+        "sill",
+        "discord",
+        "zoom.us",
+        "microsoft teams",
+        "slack",
+        "obs",
+        "teamviewer",
+        "anydesk",
+        "rustdesk",
+        "parsec",
+        "facetime",
+        "screen sharing",
+        "remote desktop",
+        "webex",
+        "loom"
+    ]
+
+    static var customApps: [String] {
+        get { UserDefaults.standard.stringArray(forKey: customAppsKey) ?? [] }
+        set { UserDefaults.standard.set(newValue, forKey: customAppsKey) }
+    }
+
+    static func addCustomApp(at url: URL) {
+        let id = Bundle(url: url)?.bundleIdentifier
+            ?? url.deletingPathExtension().lastPathComponent
+        guard !id.isEmpty else { return }
+        var list = customApps
+        if !list.contains(where: { $0.caseInsensitiveCompare(id) == .orderedSame }) {
+            list.append(id)
+            customApps = list
+        }
+    }
+
+    static func removeCustomApp(_ identifier: String) {
+        customApps = customApps.filter { $0 != identifier }
+    }
+
+    static func displayName(for identifier: String) -> String {
+        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: identifier) {
+            return FileManager.default.displayName(atPath: url.path)
+                .replacingOccurrences(of: ".app", with: "")
+        }
+        return identifier
+    }
 
     static func isActive(on screenID: String?) -> Bool {
         if isMirrored(screenID: screenID) {
@@ -201,15 +272,31 @@ enum ScreenSharing {
         if isOffConsoleSession() {
             return true
         }
-        if hasStatusIndicator() {
+        if hasActiveSharingProcess() {
             return true
         }
-        return hasActiveSharingProcess()
+        return hasStatusIndicator() && hasKnownSharingAppRunning()
+    }
+
+    private static func hasKnownSharingAppRunning() -> Bool {
+        let customLower = Set(customApps.map { $0.lowercased() })
+        for app in NSWorkspace.shared.runningApplications {
+            if let bundleID = app.bundleIdentifier {
+                if builtInBundleIDs.contains(bundleID) || customLower.contains(bundleID.lowercased()) {
+                    return true
+                }
+            }
+            if let name = app.localizedName?.lowercased() {
+                if builtInAppNames.contains(name) || customLower.contains(name) {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     /// Window Server places an onscreen `StatusIndicator` window in the menu bar whenever
-    /// macOS is showing the system privacy/screen-capture indicator (covers ScreenCaptureKit
-    /// apps like Sill, Discord, Meet, Zoom, etc. without needing Screen Recording permission).
+    /// macOS is showing the system privacy/screen-capture indicator.
     private static func hasStatusIndicator() -> Bool {
         let windowList = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID)
             as? [[String: Any]] ?? []
@@ -248,14 +335,16 @@ enum ScreenSharing {
         let bytes = proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.stride))
         guard bytes > 0 else { return false }
         let pidCount = Int(bytes) / MemoryLayout<pid_t>.stride
-        var nameBuffer = [CChar](repeating: 0, count: 256)
+        var pathBuffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
         for i in 0 ..< pidCount {
             let pid = pids[i]
             guard pid > 0 else { continue }
-            let len = proc_name(pid, &nameBuffer, UInt32(nameBuffer.count))
-            if len > 0, let name = String(cString: nameBuffer, encoding: .utf8),
-               sharingProcesses.contains(name) {
-                return true
+            let len = proc_pidpath(pid, &pathBuffer, UInt32(pathBuffer.count))
+            if len > 0, let path = String(cString: pathBuffer, encoding: .utf8) {
+                let name = (path as NSString).lastPathComponent
+                if sharingProcesses.contains(name) {
+                    return true
+                }
             }
         }
         return false
