@@ -4,11 +4,12 @@
 //
 
 import AppKit
+import CryptoKit
 import Foundation
+import SwiftUI
 
-/// Looks up the latest Meshy release on GitHub and offers to open its page when it's newer
-/// than the running version. Meshy isn't notarized, so updating means downloading the DMG from
-/// the release page; nothing is downloaded or installed here.
+/// Looks up the latest Meshy release on GitHub, verifies its SHA-256 checksum via CryptoKit,
+/// stages the updated app from the DMG, swaps the running bundle, and relaunches.
 @MainActor
 enum UpdateChecker {
     static let checksAtLaunchKey = "checkForUpdatesAtLaunch"
@@ -17,20 +18,40 @@ enum UpdateChecker {
     private static let latestReleaseURL = URL(string: "https://api.github.com/repos/MeLlamoCarl/Meshy/releases/latest")!
     private static let releasesPageURL = URL(string: "https://github.com/MeLlamoCarl/Meshy/releases/latest")!
 
+    struct Asset: Decodable {
+        let name: String
+        let browserDownloadURL: URL
+
+        enum CodingKeys: String, CodingKey {
+            case name
+            case browserDownloadURL = "browser_download_url"
+        }
+    }
+
     struct Release: Decodable {
         let tagName: String
         let htmlURL: URL
         let name: String?
+        let assets: [Asset]?
 
         enum CodingKeys: String, CodingKey {
             case tagName = "tag_name"
             case htmlURL = "html_url"
             case name
+            case assets
         }
 
         /// "v2.0.0" → "2.0.0".
         var version: String {
             tagName.hasPrefix("v") ? String(tagName.dropFirst()) : tagName
+        }
+
+        var dmgAsset: Asset? {
+            assets?.first { $0.name.hasSuffix(".dmg") }
+        }
+
+        var sha256Asset: Asset? {
+            assets?.first { $0.name.hasSuffix(".dmg.sha256") }
         }
     }
 
@@ -39,6 +60,9 @@ enum UpdateChecker {
     }
 
     private static var isChecking = false
+    private static var isUpdating = false
+    private static var progressWindow: NSWindow?
+    private static var updateTask: Task<Void, Never>?
 
     /// At launch: quietly checks (when enabled) and only speaks up about a new, unskipped version.
     static func checkAtLaunch() {
@@ -53,7 +77,7 @@ enum UpdateChecker {
     }
 
     private static func check(userInitiated: Bool) {
-        guard !isChecking else { return }
+        guard !isChecking, !isUpdating else { return }
         isChecking = true
         Task {
             defer { isChecking = false }
@@ -106,26 +130,322 @@ enum UpdateChecker {
         return false
     }
 
-    // MARK: - Alerts
+    // MARK: - In-App Update
+
+    private static func startUpdate(for release: Release) {
+        guard !isUpdating, let dmgAsset = release.dmgAsset else { return }
+        isUpdating = true
+
+        let progressModel = UpdateProgressModel(version: release.version)
+        showProgressWindow(model: progressModel)
+
+        updateTask = Task {
+            defer {
+                isUpdating = false
+                updateTask = nil
+            }
+            do {
+                try await performUpdate(release: release, dmgAsset: dmgAsset, progress: progressModel)
+            } catch is CancellationError {
+                closeProgressWindow()
+            } catch {
+                closeProgressWindow()
+                showAlert(
+                    title: "Update failed",
+                    message: "Couldn't install Meshy \(release.version):\n\n\(error.localizedDescription)"
+                )
+            }
+        }
+    }
+
+    private static func cancelUpdate() {
+        updateTask?.cancel()
+        closeProgressWindow()
+    }
+
+    private static func performUpdate(
+        release: Release,
+        dmgAsset: Asset,
+        progress: UpdateProgressModel
+    ) async throws {
+        let fm = FileManager.default
+        let workDir = fm.temporaryDirectory.appendingPathComponent("MeshyUpdate-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: workDir, withIntermediateDirectories: true)
+        var keepWorkDir = false
+        defer {
+            if !keepWorkDir {
+                try? fm.removeItem(at: workDir)
+            }
+        }
+
+        // 1. Download DMG with progress.
+        progress.status = "Downloading Meshy \(release.version)…"
+        let dmgURL = workDir.appendingPathComponent(dmgAsset.name)
+        try await downloadFile(from: dmgAsset.browserDownloadURL, to: dmgURL) { fraction in
+            progress.fraction = fraction
+        }
+        try Task.checkCancellation()
+
+        // 2. Verify SHA-256 if published alongside the DMG.
+        if let shaAsset = release.sha256Asset {
+            progress.status = "Verifying checksum…"
+            progress.fraction = nil
+            let expected = try await fetchExpectedSHA256(from: shaAsset.browserDownloadURL)
+            let actual = try await Task.detached(priority: .userInitiated) {
+                try Self.sha256Hex(of: dmgURL)
+            }.value
+            guard actual.caseInsensitiveCompare(expected) == .orderedSame else {
+                throw UpdateError.checksumMismatch
+            }
+        }
+        try Task.checkCancellation()
+
+        // 3. Mount DMG, stage Meshy.app, and verify its code signature.
+        progress.status = "Installing update…"
+        progress.fraction = nil
+        let mountDir = workDir.appendingPathComponent("mount", isDirectory: true)
+        try fm.createDirectory(at: mountDir, withIntermediateDirectories: true)
+        let stagedApp = workDir.appendingPathComponent("Meshy.app", isDirectory: true)
+
+        try await Task.detached(priority: .userInitiated) {
+            try Self.runProcess("/usr/bin/hdiutil", [
+                "attach", dmgURL.path,
+                "-nobrowse", "-readonly", "-quiet",
+                "-mountpoint", mountDir.path
+            ])
+            defer {
+                _ = try? Self.runProcess("/usr/bin/hdiutil", ["detach", mountDir.path, "-force", "-quiet"])
+            }
+            let mountedApp = mountDir.appendingPathComponent("Meshy.app")
+            guard FileManager.default.fileExists(atPath: mountedApp.path) else {
+                throw UpdateError.appNotFoundInDMG
+            }
+            try Self.runProcess("/usr/bin/ditto", [mountedApp.path, stagedApp.path])
+            try Self.runProcess("/usr/bin/codesign", ["--verify", "--deep", "--strict", stagedApp.path])
+        }.value
+        try Task.checkCancellation()
+
+        // 4. Replace current app bundle and relaunch (or open DMG if destination isn't writable).
+        let destination = Bundle.main.bundleURL
+        let parentDir = destination.deletingLastPathComponent()
+        guard fm.isWritableFile(atPath: parentDir.path) else {
+            keepWorkDir = true
+            closeProgressWindow()
+            NSWorkspace.shared.open(dmgURL)
+            showAlert(
+                title: "Manual install needed",
+                message: "Meshy couldn't write to \(parentDir.path). The downloaded DMG has been opened so you can drag Meshy to Applications."
+            )
+            return
+        }
+
+        keepWorkDir = true
+        try launchSwapHelper(stagedApp: stagedApp, destination: destination, workDir: workDir)
+        closeProgressWindow()
+        NSApp.terminate(nil)
+    }
+
+    private static func downloadFile(
+        from url: URL,
+        to destination: URL,
+        onProgress: @MainActor @escaping (Double?) -> Void
+    ) async throws {
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
+        request.setValue("Meshy/\(currentVersion)", forHTTPHeaderField: "User-Agent")
+        let (bytes, response) = try await URLSession.shared.bytes(for: request)
+        guard let http = response as? HTTPURLResponse, (200 ..< 300).contains(http.statusCode) else {
+            throw URLError(.badServerResponse)
+        }
+        let total = http.expectedContentLength
+        FileManager.default.createFile(atPath: destination.path, contents: nil)
+        let handle = try FileHandle(forWritingTo: destination)
+        defer { try? handle.close() }
+
+        var buffer = Data()
+        buffer.reserveCapacity(65_536)
+        var received: Int64 = 0
+        var lastReported: Int64 = 0
+
+        for try await byte in bytes {
+            buffer.append(byte)
+            if buffer.count >= 65_536 {
+                try handle.write(contentsOf: buffer)
+                received += Int64(buffer.count)
+                buffer.removeAll(keepingCapacity: true)
+                if total > 0, received - lastReported >= 131_072 {
+                    lastReported = received
+                    onProgress(min(Double(received) / Double(total), 1.0))
+                }
+                try Task.checkCancellation()
+            }
+        }
+        if !buffer.isEmpty {
+            try handle.write(contentsOf: buffer)
+            received += Int64(buffer.count)
+        }
+        if total > 0 {
+            onProgress(1.0)
+        }
+    }
+
+    private static func fetchExpectedSHA256(from url: URL) async throws -> String {
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+        request.setValue("Meshy/\(currentVersion)", forHTTPHeaderField: "User-Agent")
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse, (200 ..< 300).contains(http.statusCode),
+              let text = String(data: data, encoding: .utf8),
+              let hash = text.split(whereSeparator: \.isWhitespace).first,
+              hash.count == 64
+        else {
+            throw UpdateError.invalidChecksumFile
+        }
+        return String(hash)
+    }
+
+    private nonisolated static func sha256Hex(of fileURL: URL) throws -> String {
+        let handle = try FileHandle(forReadingFrom: fileURL)
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while true {
+            let chunk = try handle.read(upToCount: 262_144) ?? Data()
+            if chunk.isEmpty { break }
+            hasher.update(data: chunk)
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    private nonisolated static func runProcess(_ launchPath: String, _ arguments: [String]) throws {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: launchPath)
+        proc.arguments = arguments
+        let errPipe = Pipe()
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = errPipe
+        try proc.run()
+        proc.waitUntilExit()
+        if proc.terminationStatus != 0 {
+            let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+            let errMsg = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            throw UpdateError.commandFailed(launchPath, proc.terminationStatus, errMsg)
+        }
+    }
+
+    private static func launchSwapHelper(stagedApp: URL, destination: URL, workDir: URL) throws {
+        let pid = ProcessInfo.processInfo.processIdentifier
+        let backup = destination.appendingPathExtension("old-\(UUID().uuidString)")
+        let script = """
+        PID="$1"
+        STAGED="$2"
+        DEST="$3"
+        BACKUP="$4"
+        WORKDIR="$5"
+        while kill -0 "$PID" 2>/dev/null; do sleep 0.2; done
+        if [ -e "$DEST" ]; then
+            mv "$DEST" "$BACKUP" || exit 1
+        fi
+        if mv "$STAGED" "$DEST"; then
+            rm -rf "$BACKUP" "$WORKDIR"
+            /usr/bin/xattr -dr com.apple.quarantine "$DEST" 2>/dev/null || true
+            /usr/bin/open -n "$DEST"
+        else
+            [ -e "$BACKUP" ] && mv "$BACKUP" "$DEST"
+            rm -rf "$WORKDIR"
+            exit 1
+        fi
+        """
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/sh")
+        proc.arguments = ["-c", script, "--", "\(pid)", stagedApp.path, destination.path, backup.path, workDir.path]
+        proc.standardInput = FileHandle.nullDevice
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        try proc.run()
+    }
+
+    private enum UpdateError: LocalizedError {
+        case checksumMismatch
+        case invalidChecksumFile
+        case appNotFoundInDMG
+        case commandFailed(String, Int32, String)
+
+        var errorDescription: String? {
+            switch self {
+            case .checksumMismatch:
+                return "The downloaded file failed SHA-256 verification."
+            case .invalidChecksumFile:
+                return "The release checksum file could not be read."
+            case .appNotFoundInDMG:
+                return "Meshy.app was not found inside the downloaded DMG."
+            case let .commandFailed(path, status, message):
+                let name = URL(fileURLWithPath: path).lastPathComponent
+                return message.isEmpty ? "\(name) exited with status \(status)." : "\(name): \(message)"
+            }
+        }
+    }
+
+    // MARK: - Alerts & Progress Window
 
     private static func showUpdateAlert(for release: Release) {
         let alert = NSAlert()
         alert.alertStyle = .informational
         alert.messageText = "Meshy \(release.version) is available"
-        alert.informativeText = "You have version \(currentVersion). Download the new version from its release page on GitHub."
-        alert.addButton(withTitle: "View Release")
-        alert.addButton(withTitle: "Later")
-        alert.addButton(withTitle: "Skip This Version")
+        let hasDMG = release.dmgAsset != nil
+        alert.informativeText = hasDMG
+            ? "You have version \(currentVersion). Would you like to download and install version \(release.version) now?"
+            : "You have version \(currentVersion). Download the new version from its release page on GitHub."
+        if hasDMG {
+            alert.addButton(withTitle: "Update Now")
+            alert.addButton(withTitle: "Later")
+            alert.addButton(withTitle: "View Release")
+            alert.addButton(withTitle: "Skip This Version")
+        } else {
+            alert.addButton(withTitle: "View Release")
+            alert.addButton(withTitle: "Later")
+            alert.addButton(withTitle: "Skip This Version")
+        }
 
         NSApp.activate(ignoringOtherApps: true)
-        switch alert.runModal() {
-        case .alertFirstButtonReturn:
-            NSWorkspace.shared.open(release.htmlURL.host == "github.com" ? release.htmlURL : releasesPageURL)
-        case .alertThirdButtonReturn:
-            UserDefaults.standard.set(release.version, forKey: skippedVersionKey)
-        default:
-            break
+        let response = alert.runModal()
+        if hasDMG {
+            switch response {
+            case .alertFirstButtonReturn:
+                startUpdate(for: release)
+            case .alertThirdButtonReturn:
+                NSWorkspace.shared.open(release.htmlURL.host == "github.com" ? release.htmlURL : releasesPageURL)
+            case NSApplication.ModalResponse(rawValue: NSApplication.ModalResponse.alertThirdButtonReturn.rawValue + 1):
+                UserDefaults.standard.set(release.version, forKey: skippedVersionKey)
+            default:
+                break
+            }
+        } else {
+            switch response {
+            case .alertFirstButtonReturn:
+                NSWorkspace.shared.open(release.htmlURL.host == "github.com" ? release.htmlURL : releasesPageURL)
+            case .alertThirdButtonReturn:
+                UserDefaults.standard.set(release.version, forKey: skippedVersionKey)
+            default:
+                break
+            }
         }
+    }
+
+    private static func showProgressWindow(model: UpdateProgressModel) {
+        closeProgressWindow()
+        let view = UpdateProgressView(model: model, onCancel: { cancelUpdate() })
+        let hosting = NSHostingController(rootView: view)
+        let window = NSWindow(contentViewController: hosting)
+        window.title = "Updating Meshy"
+        window.styleMask = [.titled, .closable]
+        window.isReleasedWhenClosed = false
+        window.center()
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        progressWindow = window
+    }
+
+    private static func closeProgressWindow() {
+        progressWindow?.close()
+        progressWindow = nil
     }
 
     private static func showAlert(title: String, message: String) {
@@ -135,5 +455,42 @@ enum UpdateChecker {
         alert.addButton(withTitle: "OK")
         NSApp.activate(ignoringOtherApps: true)
         alert.runModal()
+    }
+}
+
+@MainActor
+private final class UpdateProgressModel: ObservableObject {
+    let version: String
+    @Published var status: String
+    @Published var fraction: Double? = 0
+
+    init(version: String) {
+        self.version = version
+        self.status = "Downloading Meshy \(version)…"
+    }
+}
+
+private struct UpdateProgressView: View {
+    @ObservedObject var model: UpdateProgressModel
+    let onCancel: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(model.status)
+                .font(.headline)
+            if let fraction = model.fraction {
+                ProgressView(value: fraction)
+                    .progressViewStyle(.linear)
+            } else {
+                ProgressView()
+                    .progressViewStyle(.linear)
+            }
+            HStack {
+                Spacer()
+                Button("Cancel", action: onCancel)
+            }
+        }
+        .padding(20)
+        .frame(width: 340)
     }
 }
