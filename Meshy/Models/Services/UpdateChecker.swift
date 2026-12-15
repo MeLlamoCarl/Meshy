@@ -252,40 +252,18 @@ enum UpdateChecker {
     ) async throws {
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
         request.setValue("Meshy/\(currentVersion)", forHTTPHeaderField: "User-Agent")
-        let (bytes, response) = try await URLSession.shared.bytes(for: request)
+        let downloader = DownloadProgressDelegate(onProgress: onProgress)
+        let (tempURL, response) = try await URLSession.shared.download(for: request, delegate: downloader)
         guard let http = response as? HTTPURLResponse, (200 ..< 300).contains(http.statusCode) else {
+            try? FileManager.default.removeItem(at: tempURL)
             throw URLError(.badServerResponse)
         }
-        let total = http.expectedContentLength
-        FileManager.default.createFile(atPath: destination.path, contents: nil)
-        let handle = try FileHandle(forWritingTo: destination)
-        defer { try? handle.close() }
-
-        var buffer = Data()
-        buffer.reserveCapacity(65_536)
-        var received: Int64 = 0
-        var lastReported: Int64 = 0
-
-        for try await byte in bytes {
-            buffer.append(byte)
-            if buffer.count >= 65_536 {
-                try handle.write(contentsOf: buffer)
-                received += Int64(buffer.count)
-                buffer.removeAll(keepingCapacity: true)
-                if total > 0, received - lastReported >= 131_072 {
-                    lastReported = received
-                    onProgress(min(Double(received) / Double(total), 1.0))
-                }
-                try Task.checkCancellation()
-            }
+        let fm = FileManager.default
+        if fm.fileExists(atPath: destination.path) {
+            try fm.removeItem(at: destination)
         }
-        if !buffer.isEmpty {
-            try handle.write(contentsOf: buffer)
-            received += Int64(buffer.count)
-        }
-        if total > 0 {
-            onProgress(1.0)
-        }
+        try fm.moveItem(at: tempURL, to: destination)
+        onProgress(1.0)
     }
 
     private static func fetchExpectedSHA256(from url: URL) async throws -> String {
@@ -456,6 +434,31 @@ enum UpdateChecker {
         NSApp.activate(ignoringOtherApps: true)
         alert.runModal()
     }
+}
+
+private final class DownloadProgressDelegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+    private let onProgress: @MainActor @Sendable (Double?) -> Void
+
+    init(onProgress: @MainActor @escaping @Sendable (Double?) -> Void) {
+        self.onProgress = onProgress
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didWriteData bytesWritten: Int64,
+        totalBytesWritten: Int64,
+        totalBytesExpectedToWrite: Int64
+    ) {
+        guard totalBytesExpectedToWrite > 0 else { return }
+        let fraction = min(Double(totalBytesWritten) / Double(totalBytesExpectedToWrite), 1.0)
+        let callback = onProgress
+        Task { @MainActor in
+            callback(fraction)
+        }
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {}
 }
 
 @MainActor
