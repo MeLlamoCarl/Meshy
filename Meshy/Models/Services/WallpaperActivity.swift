@@ -217,6 +217,7 @@ enum ScreenSharing {
         "tv.parsec.www",
         "com.apple.FaceTime",
         "com.apple.ScreenSharing",
+        "com.apple.screensharing.agent",
         "com.apple.RemoteDesktop",
         "com.cisco.webexmeetingsapp",
         "com.loom.desktop"
